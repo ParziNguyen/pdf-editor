@@ -5,6 +5,7 @@ App Streamlit để sửa nhanh file PDF có chữ (chứng từ xuất từ SAP
 - **Sửa / xóa:** app tự đọc mọi dòng chữ trong PDF ra bảng. Sửa nội dung trong ô, hoặc tick cột "Xóa".
 - **Thêm:** click lên trang để chọn vị trí, hoặc neo bên dưới / bên phải một dòng có sẵn.
 - Xem trước ngay sau mỗi thay đổi, rồi tải PDF đã sửa về.
+- **Tự đối chiếu với bản gốc:** trước khi tải, app so từng chữ, số trang, hình ảnh và đường kẻ của bản sửa với bản gốc. Mọi khác biệt phải khớp với những thay đổi bạn đã làm; nếu có chữ bị mất hoặc thừa ngoài ý muốn, app báo đỏ và chỉ cho tải sau khi bạn xác nhận đã xem. Danh sách "Trước / Sau" của từng thay đổi luôn hiện kèm.
 
 ## Chạy trên máy
 

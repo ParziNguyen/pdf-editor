@@ -93,6 +93,36 @@ def draw_marker(png: bytes, click, page: int, page_w: float) -> Image.Image:
     return img
 
 
+def show_verification(v: E.Verification) -> None:
+    """Hiện kết quả đối chiếu bản sửa với bản gốc."""
+    def fmt(d: dict[int, list[str]]) -> str:
+        return "\n".join(f"- Trang {p}: {' '.join(ws)}" for p, ws in sorted(d.items()))
+
+    n = len(v.changes)
+    if v.ok:
+        st.success(f"✅ Đã đối chiếu với bản gốc: chỉ có {n} thay đổi bạn đã làm, "
+                   "không có chữ, hình hay đường kẻ nào khác bị mất hoặc thêm.")
+    else:
+        msg = ["⚠️ **Đối chiếu với bản gốc phát hiện khác biệt ngoài các thay đổi bạn đã làm:**"]
+        if v.unexpected_missing:
+            msg.append("**Chữ bị mất ngoài ý muốn**\n" + fmt(v.unexpected_missing))
+        if v.unexpected_extra:
+            msg.append("**Chữ thừa ngoài ý muốn**\n" + fmt(v.unexpected_extra))
+        if v.not_applied:
+            msg.append("**Thay đổi chưa được áp dụng đúng**\n" + fmt(v.not_applied))
+        if v.structure:
+            msg.append("**Bố cục**\n" + "\n".join(f"- {s}" for s in v.structure))
+        msg.append("Hãy kiểm tra lại bản xem trước. Thường do chữ sửa nằm quá sát dòng bên cạnh.")
+        st.error("\n\n".join(msg))
+
+    with st.expander(f"Danh sách {n} thay đổi so với bản gốc", expanded=not v.ok):
+        st.dataframe(
+            pd.DataFrame([{"Trang": c.page + 1, "Loại": c.kind,
+                           "Trước": c.before, "Sau": c.after} for c in v.changes]),
+            hide_index=True, width="stretch",
+        )
+
+
 def hex_to_rgb(h: str) -> tuple[float, float, float]:
     h = h.lstrip("#")
     return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -127,22 +157,39 @@ def main() -> None:
 
     top = st.columns([1, 1, 2])
     page = top[0].number_input("Trang", 1, n_pages, 1) - 1 if n_pages > 1 else 0
-    if top[1].button("↺ Hoàn tác tất cả", use_container_width=True):
+    if top[1].button("↺ Hoàn tác tất cả", width="stretch"):
         reset_state(ss.pdf, ss.name, key)
         st.rerun()
 
     # Áp dụng thay đổi để có bản xem trước và file tải về.
     result = E.apply_changes(ss.pdf, ss.text_items, ss.edits, ss.deletions, ss.additions)
     n_changes = len(ss.edits) + len(ss.deletions) + len(ss.additions)
+
+    # Đối chiếu bản sửa với bản gốc trước khi cho tải về.
+    verification = None
+    confirmed = True
+    if n_changes:
+        verification = E.verify(ss.pdf, result.pdf, ss.text_items,
+                                ss.edits, ss.deletions, ss.additions)
+        if not verification.ok:
+            confirmed = False
+
+    report = st.container()
+    if verification and not verification.ok:
+        confirmed = report.checkbox("Tôi đã xem cảnh báo đối chiếu bên dưới và vẫn muốn tải file")
+
     top[2].download_button(
         f"⬇ Tải PDF đã sửa ({n_changes} thay đổi)",
         data=result.pdf,
         file_name=f"{Path(ss.name).stem}_edited.pdf",
         mime="application/pdf",
         type="primary",
-        use_container_width=True,
-        disabled=n_changes == 0,
+        width="stretch",
+        disabled=n_changes == 0 or not confirmed,
     )
+    if verification:
+        with report:
+            show_verification(verification)
     for w in result.warnings:
         st.warning(w)
 
@@ -177,7 +224,7 @@ def main() -> None:
                 "Xóa": st.column_config.CheckboxColumn("Xóa", width="small"),
             },
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             height=420,
             num_rows="fixed",
         )

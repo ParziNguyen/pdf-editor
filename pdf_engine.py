@@ -4,6 +4,7 @@ Không phụ thuộc Streamlit, nên có thể dùng lại trong script khác ho
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 import pymupdf
@@ -245,3 +246,90 @@ def anchor_position(item: TextItem, where: str, size: float) -> tuple[float, flo
     if where == "right":
         return item.bbox[2] + size * 0.6, item.origin[1]
     return item.bbox[0], item.origin[1] + max(item.size, size) * 1.3
+
+
+# ------------------------------------------------------------------ đối chiếu
+@dataclass
+class Change:
+    page: int
+    kind: str      # "Sửa", "Xóa", "Thêm"
+    before: str
+    after: str
+
+
+@dataclass
+class Verification:
+    changes: list[Change]
+    unexpected_missing: dict[int, list[str]]   # trang -> chữ bị mất ngoài ý muốn
+    unexpected_extra: dict[int, list[str]]     # trang -> chữ thừa ngoài ý muốn
+    not_applied: dict[int, list[str]]          # trang -> chữ lẽ ra phải đổi mà chưa đổi
+    structure: list[str]                       # cảnh báo về số trang, hình, đường kẻ
+
+    @property
+    def ok(self) -> bool:
+        return not (self.unexpected_missing or self.unexpected_extra
+                    or self.not_applied or self.structure)
+
+
+def _page_words(doc: pymupdf.Document) -> list[Counter]:
+    return [Counter(w[4] for w in page.get_text("words")) for page in doc]
+
+
+def _words(text: str) -> Counter:
+    return Counter(text.split())
+
+
+def verify(original: bytes, edited: bytes, items: list[TextItem],
+           edits: dict[str, str], deletions: set[str],
+           additions: list[Addition]) -> Verification:
+    """So PDF đã sửa với bản gốc.
+
+    Mọi chữ khác biệt phải giải thích được bằng các thay đổi người dùng đã làm;
+    chữ nào mất hoặc thừa ngoài những thay đổi đó sẽ bị báo.
+    """
+    by_id = {it.id: it for it in items}
+    changes: list[Change] = []
+    expected_removed: dict[int, Counter] = {}
+    expected_added: dict[int, Counter] = {}
+
+    def bump(d, page, c):
+        d.setdefault(page, Counter()).update(c)
+
+    for rid in sorted(set(edits) | deletions, key=lambda i: (by_id[i].page, by_id[i].origin[1], by_id[i].origin[0])):
+        it = by_id[rid]
+        bump(expected_removed, it.page, _words(it.text))
+        if rid in deletions:
+            changes.append(Change(it.page, "Xóa", it.text, ""))
+        else:
+            bump(expected_added, it.page, _words(edits[rid]))
+            changes.append(Change(it.page, "Sửa", it.text, edits[rid]))
+    for a in additions:
+        if a.text.strip():
+            bump(expected_added, a.page, _words(a.text))
+            changes.append(Change(a.page, "Thêm", "", a.text))
+
+    missing, extra, not_applied, structure = {}, {}, {}, []
+    with pymupdf.open(stream=original, filetype="pdf") as d0, \
+         pymupdf.open(stream=edited, filetype="pdf") as d1:
+        if d0.page_count != d1.page_count:
+            structure.append(f"Số trang thay đổi: {d0.page_count} → {d1.page_count}.")
+        w0, w1 = _page_words(d0), _page_words(d1)
+        for pno in range(min(d0.page_count, d1.page_count)):
+            p0, p1 = d0[pno], d1[pno]
+            if len(p0.get_images()) != len(p1.get_images()):
+                structure.append(f"Trang {pno + 1}: số hình ảnh thay đổi "
+                                 f"({len(p0.get_images())} → {len(p1.get_images())}).")
+            if len(p0.get_drawings()) != len(p1.get_drawings()):
+                structure.append(f"Trang {pno + 1}: số đường kẻ/khung thay đổi "
+                                 f"({len(p0.get_drawings())} → {len(p1.get_drawings())}).")
+            er = expected_removed.get(pno, Counter())
+            ea = expected_added.get(pno, Counter())
+            exp_gone, exp_new = er - ea, ea - er          # thay đổi ròng dự kiến
+            gone, new = w0[pno] - w1[pno], w1[pno] - w0[pno]  # thay đổi ròng thực tế
+            if m := gone - exp_gone:
+                missing[pno + 1] = sorted(m.elements())
+            if x := new - exp_new:
+                extra[pno + 1] = sorted(x.elements())
+            if n := (exp_gone - gone) + (exp_new - new):
+                not_applied[pno + 1] = sorted(n.elements())
+    return Verification(changes, missing, extra, not_applied, structure)
