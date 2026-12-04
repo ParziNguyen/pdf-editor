@@ -1,0 +1,6 @@
+streamlit>=1.40
+pymupdf>=1.24
+pymupdf-fonts>=1.0.5
+streamlit-image-coordinates>=0.1.9
+pandas
+pillow
