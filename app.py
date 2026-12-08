@@ -47,9 +47,11 @@ def reset_state(pdf: bytes, name: str, key: str) -> None:
     ss.deletions = set()   # id bị xóa
     ss.additions = []      # list[E.Addition]
     ss.click = None        # vị trí click đang chọn (page, x, y theo tọa độ PDF)
-    ss.last_raw_click = None
+    ss.seen_clicks = {}    # trang -> lần click cuối đã xử lý (tránh click cũ quay lại khi đổi trang)
     ss.snap_page = None
     ss.snap_ver = 0
+    ss.page_idx = 0
+    ss.all_pages = False   # sửa/xóa một dòng thì áp dụng cho dòng giống hệt ở các trang khác
 
 
 def page_df(page: int) -> pd.DataFrame:
@@ -63,21 +65,46 @@ def page_df(page: int) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["id", "Nội dung", "Xóa"])
 
 
-def sync_editor(page: int, edited: pd.DataFrame) -> None:
-    """Ghi lại thay đổi trong bảng vào session_state (để không mất khi đổi trang)."""
+def _set_state(rid: str, original: str, text: str, deleted: bool) -> None:
     ss = st.session_state
-    original = {it.id: it.text for it in ss.text_items if it.page == page}
+    if deleted:
+        ss.deletions.add(rid)
+    else:
+        ss.deletions.discard(rid)
+    if text != original:
+        ss.edits[rid] = text
+    else:
+        ss.edits.pop(rid, None)
+
+
+def sync_editor(page: int, edited: pd.DataFrame) -> int:
+    """Ghi lại thay đổi trong bảng vào session_state (để không mất khi đổi trang).
+
+    Nếu bật "áp dụng cho mọi trang", dòng nào vừa đổi thì các dòng có nội dung gốc
+    giống hệt ở trang khác cũng đổi theo. Trả về số dòng ở trang khác được đổi theo.
+    """
+    ss = st.session_state
+    by_id = {it.id: it for it in ss.text_items}
+    propagated = 0
     for row in edited.itertuples(index=False):
         rid, text, deleted = row[0], row[1], bool(row[2])
-        if deleted:
-            ss.deletions.add(rid)
-        else:
-            ss.deletions.discard(rid)
         text = "" if pd.isna(text) else str(text)
-        if text != original.get(rid):
-            ss.edits[rid] = text
-        else:
-            ss.edits.pop(rid, None)
+        it = by_id[rid]
+        changed = (text, deleted) != (ss.edits.get(rid, it.text), rid in ss.deletions)
+        _set_state(rid, it.text, text, deleted)
+        if changed and ss.all_pages:
+            for other in ss.text_items:
+                if other.page != page and other.text == it.text:
+                    _set_state(other.id, other.text, text, deleted)
+                    propagated += 1
+    return propagated
+
+
+def page_changes(page: int) -> int:
+    ss = st.session_state
+    ids = {it.id for it in ss.text_items if it.page == page}
+    return (len(ids & set(ss.edits)) + len(ids & ss.deletions)
+            + sum(1 for a in ss.additions if a.page == page))
 
 
 def draw_marker(png: bytes, click, page: int, page_w: float) -> Image.Image:
@@ -155,8 +182,9 @@ def main() -> None:
         st.warning("File này không có chữ để sửa (có thể là bản scan). "
                    "Bạn vẫn thêm chữ mới được.")
 
+    ss.page_idx = min(ss.page_idx, n_pages - 1)
     top = st.columns([1, 1, 2])
-    page = top[0].number_input("Trang", 1, n_pages, 1) - 1 if n_pages > 1 else 0
+    top[0].markdown(f"**{ss.name}** · {n_pages} trang")
     if top[1].button("↺ Hoàn tác tất cả", width="stretch"):
         reset_state(ss.pdf, ss.name, key)
         st.rerun()
@@ -193,6 +221,31 @@ def main() -> None:
     for w in result.warnings:
         st.warning(w)
 
+    # ---- Chuyển trang: luôn hiện rõ đang ở trang mấy / tổng số trang
+    if n_pages > 1:
+        def label(i: int) -> str:
+            n = page_changes(i)
+            return f"Trang {i + 1} / {n_pages}" + (f"  ·  {n} thay đổi" if n else "")
+
+        nav = st.columns([1, 4, 1])
+        if nav[0].button("◀ Trang trước", width="stretch", disabled=ss.page_idx == 0):
+            ss.page_idx -= 1
+            st.rerun()
+        choice = nav[1].selectbox("Trang", range(n_pages), index=ss.page_idx,
+                                  format_func=label, label_visibility="collapsed",
+                                  key=f"pagesel_{key}_{ss.page_idx}")
+        if choice != ss.page_idx:
+            ss.page_idx = choice
+            st.rerun()
+        if nav[2].button("Trang sau ▶", width="stretch", disabled=ss.page_idx == n_pages - 1):
+            ss.page_idx += 1
+            st.rerun()
+        others = [i + 1 for i in range(n_pages) if i != ss.page_idx and page_changes(i)]
+        if others:
+            st.caption("Các trang khác cũng có thay đổi: trang "
+                       + ", ".join(map(str, others)) + ". Mọi thay đổi đều có trong file tải về.")
+    page = ss.page_idx
+
     left, right = st.columns([1.05, 1], gap="large")
 
     # ---- Bên trái: trang PDF, click để chọn vị trí thêm chữ
@@ -202,15 +255,22 @@ def main() -> None:
         img = draw_marker(png, ss.click, page, page_w)
         st.caption("Click lên trang để chọn chỗ thêm chữ mới (dấu ⊕ đỏ).")
         raw = streamlit_image_coordinates(img, width=DISPLAY_WIDTH, key=f"img_{key}_{page}")
-        if raw and raw != ss.last_raw_click:
-            ss.last_raw_click = raw
+        if raw and raw != ss.seen_clicks.get(page):
+            ss.seen_clicks[page] = raw
             k = page_w / raw["width"]
             ss.click = {"page": page, "x": raw["x"] * k, "y": raw["y"] * k}
             st.rerun()
 
     # ---- Bên phải: bảng sửa/xóa và khung thêm chữ
     with right:
-        st.subheader("Sửa / xóa chữ có sẵn")
+        st.subheader(f"Sửa / xóa chữ có sẵn — trang {page + 1}")
+        if n_pages > 1:
+            st.toggle(
+                "Áp dụng cho mọi trang có dòng giống hệt",
+                key="all_pages",
+                help="Bật khi file nhiều trang lặp lại cùng nội dung (tiêu đề, số hóa đơn...): "
+                     "sửa hoặc xóa một dòng ở đây thì các dòng giống hệt ở trang khác cũng đổi theo.",
+            )
         if ss.snap_page != page:
             ss.snap_page = page
             ss.snap_ver += 1
@@ -229,7 +289,9 @@ def main() -> None:
             num_rows="fixed",
         )
         before = (dict(ss.edits), set(ss.deletions))
-        sync_editor(page, edited)
+        propagated = sync_editor(page, edited)
+        if propagated:
+            st.toast(f"Đã áp dụng thêm cho {propagated} dòng giống hệt ở các trang khác.")
         if before != (ss.edits, ss.deletions):
             st.rerun()  # cập nhật bản xem trước ngay
 
